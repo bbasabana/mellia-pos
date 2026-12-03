@@ -13,26 +13,39 @@ import {
   getOpenPeriodStart,
   getStartDate,
 } from "@/lib/cash-period";
-import { getOpenDayPeriod } from "@/lib/cash-count";
+import { businessDayEnd, getOpenDayPeriod, saleDay } from "@/lib/cash-count";
+
+/**
+ * End of the closed period. With `upToDay` (YYYY-MM-DD) the closure stops at the end of that
+ * business day (06:00 Kinshasa the next morning), so today's sales stay in the new period;
+ * without it, the closure stops now. Never in the future.
+ */
+function resolvePeriodEnd(upToDay: unknown, now = new Date()): Date | null {
+  if (upToDay === undefined || upToDay === null || upToDay === "") return now;
+  if (typeof upToDay !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(upToDay)) return null;
+  if (upToDay >= saleDay(now)) return now;
+  const end = businessDayEnd(upToDay);
+  return Number.isNaN(end.getTime()) ? null : end;
+}
 
 /**
  * What still stands in the way of a monthly closure: sales not yet covered by a day
  * closure, and day gaps still "à vérifier" in the period.
  */
-async function getClosureChecks(periodStart: Date) {
+async function getClosureChecks(periodStart: Date, periodEnd: Date) {
   const open = await getOpenDayPeriod();
   const [unclosedSales, pendingGaps] = await Promise.all([
     prisma.sale.count({
-      where: { status: "COMPLETED", createdAt: { gte: open.periodStart } },
+      where: { status: "COMPLETED", createdAt: { gte: open.periodStart, lt: periodEnd } },
     }),
     prisma.cashCount.count({
-      where: { status: "TO_VERIFY", periodEnd: { gte: periodStart } },
+      where: { status: "TO_VERIFY", periodEnd: { gte: periodStart, lte: periodEnd } },
     }),
   ]);
   return { unclosedSales, unclosedSince: open.periodStart, pendingGaps };
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
     const session = await getServerSession(authOptions);
     if (!session?.user) {
@@ -42,12 +55,12 @@ export async function GET() {
     const lastClosure = await getLastCashClosure();
     const openPeriodStart = getOpenPeriodStart(lastClosure);
     const openingBalance = getOpeningBalance(lastClosure);
-    const now = new Date();
+    const now = resolvePeriodEnd(new URL(req.url).searchParams.get("upToDay")) ?? new Date();
 
     const periodStart = openPeriodStart ?? new Date(0);
     const [totals, checks, startDate] = await Promise.all([
       getCashPeriodTotals({ gte: periodStart, lte: now }),
-      getClosureChecks(periodStart),
+      getClosureChecks(periodStart, now),
       getStartDate(),
     ]);
     const theoreticalBalance = computeTheoreticalBalance(openingBalance, totals);
@@ -77,6 +90,7 @@ export async function GET() {
         openPeriodStart,
         openingBalance,
         startDate,
+        periodEnd: now,
         checks,
         currentPeriod: {
           ...totals,
@@ -105,7 +119,9 @@ export async function GET() {
 }
 
 /**
- * POST {kind?, closingBalanceCdf, notes?, force?}
+ * POST {kind?, closingBalanceCdf, notes?, force?, upToDay?}
+ *  - upToDay (YYYY-MM-DD): the closure covers up to the end of that business day; later
+ *    sales (today's) stay in the new period. Without it, up to now.
  *  - kind "OPENING" (admin): clôture de démarrage. The counted cash becomes the opening
  *    balance and everything before now is archived. No adjustment expense is booked: the
  *    old period is set aside, not corrected.
@@ -167,10 +183,19 @@ export async function POST(req: NextRequest) {
     const openingBalance = getOpeningBalance(lastClosure);
     const openPeriodStart = getOpenPeriodStart(lastClosure);
     const periodStart = openPeriodStart ?? new Date(0);
-    const periodEnd = new Date();
+    const periodEnd = resolvePeriodEnd(body.upToDay);
+    if (!periodEnd) {
+      return NextResponse.json({ success: false, error: "Date de fin invalide" }, { status: 400 });
+    }
+    if (periodEnd <= periodStart) {
+      return NextResponse.json(
+        { success: false, error: "Cette journée est déjà couverte par la clôture précédente" },
+        { status: 400 }
+      );
+    }
 
     if (kind === "MONTH") {
-      const checks = await getClosureChecks(periodStart);
+      const checks = await getClosureChecks(periodStart, periodEnd);
       const blockers: string[] = [];
       if (checks.unclosedSales > 0) {
         blockers.push(`${checks.unclosedSales} vente(s) pas encore couvertes par une clôture de la journée`);
@@ -199,7 +224,13 @@ export async function POST(req: NextRequest) {
     const fmt = (d: Date) =>
       d.toLocaleDateString("fr-FR", { day: "2-digit", month: "short", year: "numeric", timeZone: "Africa/Kinshasa" });
     const label =
-      kind === "OPENING" ? `Démarrage — ${fmt(periodEnd)}` : formatClosureLabel(periodStart, periodEnd);
+      kind === "OPENING"
+        ? `Démarrage — ${fmt(periodEnd)}`
+        : formatClosureLabel(
+            periodStart,
+            // Up to a day's end (06:00 the next morning): name the last day included.
+            body.upToDay ? new Date(periodEnd.getTime() - 7 * 3600_000) : periodEnd
+          );
 
     const result = await prisma.$transaction(async (tx) => {
       if (needsAdjustment && adjustmentCategoryId) {

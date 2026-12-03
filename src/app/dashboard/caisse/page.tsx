@@ -85,7 +85,13 @@ type CaisseData = {
 
 type MonthPreview = {
     checks: { unclosedSales: number; unclosedSince: string; pendingGaps: number };
+    currentPeriod: { theoreticalBalance: number };
 };
+
+/** Yesterday's business day (YYYY-MM-DD, Kinshasa): a day runs from 06:00 to 06:00. */
+function businessYesterday(now = Date.now()): string {
+    return new Date(now + 3600_000 - 6 * 3600_000 - 86400_000).toISOString().slice(0, 10);
+}
 
 const when = (d: string, pattern = "d MMM yyyy 'à' HH:mm") => format(new Date(d), pattern, { locale: fr });
 const signed = (v: number) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${fc(Math.abs(v))}`;
@@ -656,15 +662,20 @@ function ClosureModal({
     const [force, setForce] = useState(false);
     const [saving, setSaving] = useState(false);
     const [preview, setPreview] = useState<MonthPreview | null>(null);
+    // By default the closure stops at the end of yesterday: today's sales open the new period.
+    const [upTo, setUpTo] = useState<"yesterday" | "now">("yesterday");
+    const yesterday = businessYesterday();
+    const upToDay = upTo === "yesterday" ? yesterday : "";
     const a = moneyAmounts(money, data.rate);
 
     useEffect(() => {
         if (kind !== "MONTH") return;
-        fetch("/api/expenses/month-closure")
+        setPreview(null);
+        fetch(`/api/expenses/month-closure${upToDay ? `?upToDay=${upToDay}` : ""}`)
             .then((r) => r.json())
             .then((j) => j.success && setPreview(j.data))
             .catch(() => undefined);
-    }, [kind]);
+    }, [kind, upToDay]);
 
     const blockers: string[] = [];
     if (kind === "MONTH" && preview) {
@@ -676,6 +687,8 @@ function ClosureModal({
         if (preview.checks.pendingGaps > 0) blockers.push(`${preview.checks.pendingGaps} écart(s) de journée sont encore « à vérifier ».`);
     }
     const blocked = blockers.length > 0 && !force;
+    // What the Caisse should hold at the end of the closed period (not now).
+    const expectedCdf = preview ? Math.round(preview.currentPeriod.theoreticalBalance) : data.balanceCdf;
 
     const submit = async () => {
         if (force && !notes.trim()) {
@@ -693,6 +706,7 @@ function ClosureModal({
                     closingBalanceCdf: a.totalCdf,
                     notes: notes.trim() ? `${notes.trim()} — ${detail}` : detail,
                     force,
+                    upToDay: upToDay || undefined,
                 }),
             });
             const json = await res.json();
@@ -741,12 +755,37 @@ function ClosureModal({
                         )}
                         <div className="flex items-center justify-between text-sm px-1">
                             <span className="text-gray-500">Solde attendu</span>
-                            <span className="font-semibold tabular-nums">{fc(data.balanceCdf)}</span>
+                            <span className="font-semibold tabular-nums">{fc(expectedCdf)}</span>
                         </div>
                     </>
                 )}
+                <div className="grid grid-cols-2 gap-2">
+                    {(
+                        [
+                            ["yesterday", `Jusqu'au ${format(new Date(`${yesterday}T12:00:00`), "d MMM", { locale: fr })} inclus`],
+                            ["now", "Jusqu'à maintenant"],
+                        ] as const
+                    ).map(([value, label]) => (
+                        <button
+                            key={value}
+                            type="button"
+                            onClick={() => setUpTo(value)}
+                            className={cn(
+                                "rounded-lg border px-3 py-2 text-xs font-semibold",
+                                upTo === value ? "border-gray-900 bg-gray-900 text-white" : "border-gray-200 text-gray-700"
+                            )}
+                        >
+                            {label}
+                        </button>
+                    ))}
+                </div>
+                <p className="text-xs text-gray-500 px-1">
+                    {upTo === "yesterday"
+                        ? `Les ventes d'aujourd'hui restent dans la nouvelle période${kind === "OPENING" ? " (elles ne passent pas en archives)" : ""}.`
+                        : "Tout ce qui a été enregistré jusqu'à maintenant, ventes d'aujourd'hui comprises."}
+                </p>
                 <MoneyCount value={money} onChange={setMoney} rate={data.rate} autoFocus />
-                {kind === "MONTH" && a.filled && <Gap diff={a.totalCdf - data.balanceCdf} />}
+                {kind === "MONTH" && a.filled && <Gap diff={a.totalCdf - expectedCdf} />}
                 <input
                     value={notes}
                     onChange={(e) => setNotes(e.target.value)}
