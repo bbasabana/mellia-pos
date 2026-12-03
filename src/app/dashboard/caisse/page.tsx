@@ -146,7 +146,7 @@ export default function CaissePage() {
 
     const rate = data?.rate ?? 2850;
     const b = data?.breakdown;
-    const canStart = isAdmin && data && (!data.startDate || data.canRedoStart);
+    const canStart = isAdmin && !!data;
 
     return (
         <DashboardLayout>
@@ -175,7 +175,7 @@ export default function CaissePage() {
                         {canStart && (
                             <button type="button" onClick={() => setModal("OPENING")} className="ui-btn-ghost">
                                 <Flag size={16} />
-                                {data?.startDate ? "Refaire le démarrage" : "Démarrage"}
+                                {!data?.startDate ? "Démarrage" : data.canRedoStart ? "Refaire le démarrage" : "Nouveau départ"}
                             </button>
                         )}
                         {isManager && data?.startDate && (
@@ -722,7 +722,7 @@ function ClosureModal({
     };
 
     return (
-        <Modal isOpen onClose={onClose} title={kind === "OPENING" ? "Démarrage de la caisse" : "Clôturer le mois"} size="md">
+        <Modal isOpen onClose={onClose} title={kind === "OPENING" ? (data.startDate ? "Nouveau départ de la caisse" : "Démarrage de la caisse") : "Clôturer le mois"} size="md">
             <div className="space-y-4">
                 {kind === "OPENING" ? (
                     <div className="rounded-lg bg-indigo-50 border border-indigo-100 p-3 text-xs text-indigo-900 space-y-1.5 leading-relaxed">
@@ -730,7 +730,10 @@ function ClosureModal({
                             L&apos;argent compté devient l&apos;<strong>argent de départ</strong> de la caisse. Ventes, dépenses et achats
                             d&apos;avant passent en archives (consultables, hors totaux).
                         </p>
-                        <p>Possible à refaire tant qu&apos;aucune journée n&apos;est clôturée.</p>
+                        <p>
+                            Pour repartir de zéro (nouveau mois), laissez les montants vides : la caisse démarre à 0 FC et
+                            l&apos;historique d&apos;avant reste consultable dans les Archives.
+                        </p>
                     </div>
                 ) : (
                     <>
@@ -798,7 +801,7 @@ function ClosureModal({
                 <button
                     type="button"
                     onClick={submit}
-                    disabled={!a.filled || saving || blocked || (kind === "MONTH" && !preview)}
+                    disabled={(!a.filled && kind !== "OPENING") || saving || blocked || (kind === "MONTH" && !preview)}
                     className="ui-btn-primary w-full py-3"
                 >
                     {saving && <Loader2 size={16} className="animate-spin" />}

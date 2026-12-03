@@ -122,8 +122,8 @@ export async function GET(req: NextRequest) {
  * POST {kind?, closingBalanceCdf, notes?, force?, upToDay?}
  *  - upToDay (YYYY-MM-DD): the closure covers up to the end of that business day; later
  *    sales (today's) stay in the new period. Without it, up to now.
- *  - kind "OPENING" (admin): clôture de démarrage. The counted cash becomes the opening
- *    balance and everything before now is archived. No adjustment expense is booked: the
+ *  - kind "OPENING" (admin): démarrage / nouveau départ. The counted cash (0 allowed) becomes
+ *    the opening balance and everything before the cut is archived, closed days included. No adjustment expense is booked: the
  *    old period is set aside, not corrected.
  *  - kind "MONTH" (admin/manager): monthly closure. Refused while sales are not covered by a
  *    day closure or day gaps are still to verify, unless an admin forces it with a reason.
@@ -161,24 +161,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (kind === "OPENING") {
-      // The start-up can be redone (e.g. 0 FC first, the counted amount later) until the
-      // first day is closed: after that, real operations would be archived.
-      const startDate = await getStartDate();
-      if (startDate) {
-        const closedDays = await prisma.cashCount.count({ where: { periodEnd: { gte: startDate } } });
-        if (closedDays > 0) {
-          return NextResponse.json(
-            {
-              success: false,
-              error: "Des journées ont déjà été clôturées depuis le démarrage : il ne peut plus être refait.",
-            },
-            { status: 409 }
-          );
-        }
-      }
-    }
-
     const lastClosure = await getLastCashClosure();
     const openingBalance = getOpeningBalance(lastClosure);
     const openPeriodStart = getOpenPeriodStart(lastClosure);
@@ -192,6 +174,21 @@ export async function POST(req: NextRequest) {
         { success: false, error: "Cette journée est déjà couverte par la clôture précédente" },
         { status: 400 }
       );
+    }
+
+    if (kind === "OPENING") {
+      // A new start (e.g. a new month from 0) archives everything before its date, closed
+      // days included. It cannot cut through a day that is already closed after that date.
+      const closedAfter = await prisma.cashCount.count({ where: { periodEnd: { gt: periodEnd } } });
+      if (closedAfter > 0) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Des journées après cette date sont déjà clôturées : rouvrez-les d'abord.",
+          },
+          { status: 409 }
+        );
+      }
     }
 
     if (kind === "MONTH") {
