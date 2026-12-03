@@ -9,6 +9,7 @@ import { PurchaseAnalytics, type TopItem } from "@/components/purchases/Purchase
 import { InvestmentForm } from "@/components/stock/InvestmentForm";
 import { Modal } from "@/components/ui/Modal";
 import { SOURCE_LABELS, fc } from "@/components/purchases/purchase-format";
+import { MissingItemsCard, type MissingItem } from "@/components/purchases/MissingItemsCard";
 
 const PERIODS = [
     { id: "day", label: "Jour", long: "Aujourd'hui" },
@@ -19,6 +20,7 @@ const PERIODS = [
 ];
 
 type PurchasesData = {
+    missing: MissingItem[];
     history: any[];
     stats: { count: number; totalCdf: number; totalUsd: number; vendableCdf: number; nonVendableCdf: number; transportCdf: number; expectedProfitCdf: number };
     bySource: Record<string, { totalCdf: number; count: number }>;
@@ -166,6 +168,8 @@ export default function PurchasesPage() {
                             color="text-purple-600 bg-purple-50"
                         />
                     </div>
+
+                    <MissingItemsCard items={data?.missing ?? []} onChanged={fetchData} />
 
                     {/* WHERE THE MONEY CAME FROM / WHO BOUGHT */}
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">

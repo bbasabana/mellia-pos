@@ -8,6 +8,7 @@ import { closedDayRefusal } from "@/lib/cash-count";
 import { createAuditLog } from "@/lib/audit";
 import { kinshasaPeriodStart, resolveEntryDate } from "@/lib/entry-date";
 import { buildDescription, buyerKey, parseBuyer } from "@/lib/purchase-buyer";
+import { MISSING_WHERE, isMissing, missingLocation, missingReason } from "@/lib/purchase-missing";
 
 /**
  * Menu Achat. A purchase (Investment) is a list of lines; each line adds stock (StockMovement IN
@@ -64,7 +65,10 @@ export async function GET(req: Request) {
                 },
             });
             if (!investment) return fail("Achat introuvable", 404);
-            return NextResponse.json({ success: true, data: { ...investment, ...parseBuyer(investment.description) } });
+            const movements = investment.movements.map((m) =>
+                isMissing(m) ? { ...m, missing: true, toLocation: missingLocation(m) } : { ...m, missing: false }
+            );
+            return NextResponse.json({ success: true, data: { ...investment, movements, ...parseBuyer(investment.description) } });
         }
 
         const period = searchParams.get("period") || "month"; // day, week, month, year, all
@@ -146,10 +150,36 @@ export async function GET(req: Request) {
             };
         });
 
+        // Units paid but not delivered yet, whatever the period: they are still owed.
+        const pending = await prisma.stockMovement.findMany({
+            where: withEra(MISSING_WHERE, "createdAt", await getStartDate(), false),
+            orderBy: { createdAt: "asc" },
+            include: {
+                product: { select: { name: true, saleUnit: true, purchaseUnit: true, packingQuantity: true } },
+                investment: { select: { date: true, description: true } },
+            },
+        });
+        const missing = pending.map((m) => ({
+            id: m.id,
+            investmentId: m.investmentId,
+            date: m.investment?.date ?? m.createdAt,
+            buyer: parseBuyer(m.investment?.description).buyer,
+            productName: m.product.name,
+            saleUnit: m.product.saleUnit,
+            purchaseUnit: m.product.purchaseUnit,
+            packingQuantity: m.product.packingQuantity,
+            quantity: Number(m.quantity),
+            costCdf: Number(m.costValue || 0),
+            location: missingLocation(m),
+        }));
+        const missingByPurchase = new Map<string, number>();
+        for (const m of missing) missingByPurchase.set(m.investmentId!, (missingByPurchase.get(m.investmentId!) ?? 0) + m.quantity);
+
         return NextResponse.json({
             success: true,
             data: {
-                history: filtered.slice(0, 300),
+                missing,
+                history: filtered.slice(0, 300).map((r) => ({ ...r, missingQty: missingByPurchase.get(r.id) ?? 0 })),
                 stats,
                 bySource,
                 buyers: [...buyers.values()].sort((a, b) => b.totalCdf - a.totalCdf),
@@ -177,7 +207,8 @@ type PurchaseInput = {
         isNew?: boolean;
         productName?: string;
         newUnit?: string;
-        quantity: number;
+        quantity: number; // stock units paid
+        missing: number; // of which not delivered yet (owed by the supplier)
         lineTotalCdf: number;
         location: StockLocation;
     }>;
@@ -212,12 +243,15 @@ function readInput(body: any, previousDate: Date | null): PurchaseInput {
         if (!LOCATIONS.includes(location)) throw new PurchaseError(`Destination invalide pour ${name}`);
         if (raw.isNew && !String(raw.productName || "").trim()) throw new PurchaseError("Nom du nouveau produit manquant");
         if (!raw.isNew && !raw.productId) throw new PurchaseError(`Produit manquant (${name})`);
+        const missing = Number(raw.missing || 0);
+        if (!(missing >= 0) || missing > quantity) throw new PurchaseError(`Manquants invalides pour ${name}`);
         return {
             productId: raw.isNew ? undefined : String(raw.productId),
             isNew: !!raw.isNew,
             productName: raw.productName ? String(raw.productName).trim() : undefined,
             newUnit: raw.newUnit,
             quantity,
+            missing,
             lineTotalCdf: round2(lineTotalCdf),
             location,
         };
@@ -290,23 +324,41 @@ async function writeLines(tx: Tx, investmentId: string, input: PurchaseInput, us
         agg.qty += item.quantity;
         perProduct.set(product.id, agg);
 
-        await tx.stockMovement.create({
-            data: {
-                productId: product.id,
-                type: "IN",
-                quantity: item.quantity,
-                toLocation: item.location,
-                reason: `${reason} #${investmentId.slice(-4)}`,
-                costValue: item.lineTotalCdf,
-                userId,
-                investmentId,
-            },
-        });
-        await tx.stockItem.upsert({
-            where: { productId_location: { productId: product.id, location: item.location } },
-            update: { quantity: { increment: item.quantity } },
-            create: { productId: product.id, location: item.location, quantity: item.quantity },
-        });
+        // What arrived enters the stock; what is missing waits on the purchase (see purchase-missing).
+        const received = item.quantity - item.missing;
+        const missingCost = round2((item.lineTotalCdf * item.missing) / item.quantity);
+        if (received > 0) {
+            await tx.stockMovement.create({
+                data: {
+                    productId: product.id,
+                    type: "IN",
+                    quantity: received,
+                    toLocation: item.location,
+                    reason: `${reason} #${investmentId.slice(-4)}`,
+                    costValue: round2(item.lineTotalCdf - missingCost),
+                    userId,
+                    investmentId,
+                },
+            });
+            await tx.stockItem.upsert({
+                where: { productId_location: { productId: product.id, location: item.location } },
+                update: { quantity: { increment: received } },
+                create: { productId: product.id, location: item.location, quantity: received },
+            });
+        }
+        if (item.missing > 0) {
+            await tx.stockMovement.create({
+                data: {
+                    productId: product.id,
+                    type: "ADJUSTMENT",
+                    quantity: item.missing,
+                    reason: missingReason(item.location, investmentId),
+                    costValue: missingCost,
+                    userId,
+                    investmentId,
+                },
+            });
+        }
     }
 
     // Cost price follows the latest purchase of the product (an older, back-dated one does not).
@@ -478,6 +530,75 @@ export async function PUT(req: Request) {
     } catch (error) {
         if (error instanceof PurchaseError) return fail(error.message, 400);
         console.error("Investment PUT Error:", error);
+        return fail("Erreur serveur", 500);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// PATCH {movementId, quantity}: missing units handed over by the supplier → stock in
+// ---------------------------------------------------------------------------------------------
+
+export async function PATCH(req: Request) {
+    try {
+        const auth = await managerSession();
+        if ("error" in auth) return auth.error;
+
+        const body = await req.json();
+        const movementId = String(body.movementId || "");
+        const pending = movementId ? await prisma.stockMovement.findUnique({ where: { id: movementId }, include: { product: { select: { name: true } } } }) : null;
+        if (!pending || !isMissing(pending)) return fail("Ce manquant n'existe plus : rechargez la page.", 404);
+
+        const owed = Number(pending.quantity);
+        const quantity = body.quantity === undefined ? owed : Number(body.quantity);
+        if (!(quantity > 0) || quantity > owed) return fail(`Quantité reçue invalide (au plus ${owed.toLocaleString("fr-FR")})`, 400);
+
+        const target = missingLocation(pending);
+        const location = (LOCATIONS.includes(target) ? target : "DEPOT") as StockLocation;
+        const cost = Number(pending.costValue || 0);
+        const receivedCost = round2((cost * quantity) / owed);
+
+        await prismaUnpooled.$transaction(
+            async (tx) => {
+                await tx.stockMovement.create({
+                    data: {
+                        productId: pending.productId,
+                        type: "IN",
+                        quantity,
+                        toLocation: location,
+                        reason: `Manquant récupéré #${pending.investmentId!.slice(-4)}`,
+                        costValue: receivedCost,
+                        userId: auth.userId,
+                        investmentId: pending.investmentId,
+                    },
+                });
+                await tx.stockItem.upsert({
+                    where: { productId_location: { productId: pending.productId, location } },
+                    update: { quantity: { increment: quantity } },
+                    create: { productId: pending.productId, location, quantity },
+                });
+                if (quantity >= owed) {
+                    await tx.stockMovement.delete({ where: { id: pending.id } });
+                } else {
+                    await tx.stockMovement.update({
+                        where: { id: pending.id },
+                        data: { quantity: owed - quantity, costValue: round2(cost - receivedCost) },
+                    });
+                }
+            },
+            { timeout: 30_000, maxWait: 10_000 }
+        );
+
+        await createAuditLog({
+            userId: auth.userId,
+            action: "RECEIVE_MISSING",
+            entity: "Investment",
+            entityId: pending.investmentId!,
+            metadata: { product: pending.product.name, quantity, owedBefore: owed, location },
+        });
+
+        return NextResponse.json({ success: true, data: { received: quantity, stillMissing: owed - quantity } });
+    } catch (error) {
+        console.error("Investment PATCH Error:", error);
         return fail("Erreur serveur", 500);
     }
 }

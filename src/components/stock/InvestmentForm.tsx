@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { Plus, PlusCircle, RefreshCw, Save, Search, Trash2, User, X } from "lucide-react";
+import { Pencil, Plus, PlusCircle, RefreshCw, Save, Search, Trash2, User, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { showToast } from "@/components/ui/Toast";
 import { fc, kinshasaDateStr, kinshasaTodayStr, unitOne } from "@/components/purchases/purchase-format";
@@ -14,6 +14,9 @@ import { fc, kinshasaDateStr, kinshasaTodayStr, unitOne } from "@/components/pur
  *   stock entered = quantity × (pack size if bought by pack, else 1)
  *   line total    = quantity × price   (or the total typed)
  *   cost price    = line total ÷ stock entered   (per bottle, per piece…)
+ *
+ * Missing units (a casier of 24 with only 20 bottles): paid, so they count in the cost price,
+ * but only what arrived enters the stock. The rest waits on the purchase until « Récupéré ».
  *
  * Amounts typed in USD are converted with the rate of the purchase (from Settings by default).
  */
@@ -30,7 +33,8 @@ type Line = {
     packQty: number; // stock units per pack, for this line
     buyBy: "PACK" | "UNIT";
     displayQty: number; // in the unit bought
-    quantity: number; // stock units entered
+    quantity: number; // stock units paid
+    missing: number; // of which not delivered yet
     amount: number; // line total, in amountCurrency
     amountCurrency: Currency;
     location: string;
@@ -96,6 +100,7 @@ export function InvestmentForm({ editId, onSuccess, onCancel }: { editId?: strin
     const [priceMode, setPriceMode] = useState<"UNIT" | "TOTAL">("UNIT");
     const [priceInput, setPriceInput] = useState("");
     const [location, setLocation] = useState("DEPOT");
+    const [missingInput, setMissingInput] = useState("");
 
     useEffect(() => {
         fetch("/api/products")
@@ -136,11 +141,21 @@ export function InvestmentForm({ editId, onSuccess, onCancel }: { editId?: strin
                 setTransport({ input: Number(inv.transportFeeCdf || 0) ? String(Number(inv.transportFeeCdf)) : "", currency: "CDF" });
                 setBuyerName(inv.buyer || "");
                 setNotes(inv.notes || "");
+                // A line = what arrived (IN) + what is still missing, for the same product and place.
+                const merged = new Map<string, { mov: any; quantity: number; missing: number; cost: number }>();
+                for (const mov of inv.movements) {
+                    const key = `${mov.productId}|${mov.toLocation || "DEPOT"}`;
+                    const row = merged.get(key) ?? { mov, quantity: 0, missing: 0, cost: 0 };
+                    const q = Number(mov.quantity);
+                    row.quantity += q;
+                    if (mov.missing) row.missing += q;
+                    row.cost += Number(mov.costValue || 0);
+                    merged.set(key, row);
+                }
                 setItems(
-                    inv.movements.map((mov: any): Line => {
+                    [...merged.values()].map(({ mov, quantity: q, missing, cost }): Line => {
                         const prod = mov.product;
                         const pack = Number(prod.packingQuantity) || 1;
-                        const q = Number(mov.quantity);
                         const byPack = pack > 1 && !!prod.purchaseUnit && q % pack === 0;
                         return {
                             productId: mov.productId,
@@ -153,7 +168,8 @@ export function InvestmentForm({ editId, onSuccess, onCancel }: { editId?: strin
                             buyBy: byPack ? "PACK" : "UNIT",
                             displayQty: byPack ? q / pack : q,
                             quantity: q,
-                            amount: Number(mov.costValue || 0),
+                            missing,
+                            amount: cost,
                             amountCurrency: "CDF",
                             location: mov.toLocation || "DEPOT",
                             isVendable: prod.type !== "NON_VENDABLE",
@@ -187,11 +203,12 @@ export function InvestmentForm({ editId, onSuccess, onCancel }: { editId?: strin
         const price = num(priceInput);
         if (!(q > 0) || !(price > 0)) return null;
         const stockQty = q * (lineBuyBy === "PACK" ? linePack : 1);
+        const missing = Math.max(0, num(missingInput));
         const total = priceMode === "TOTAL" ? price : q * price;
         const totalCdf = toCdf(total, currency);
-        return { q, stockQty, total, totalCdf, unitCostCdf: totalCdf / stockQty };
+        return { q, stockQty, missing, missingOk: missing <= stockQty, total, totalCdf, unitCostCdf: totalCdf / stockQty };
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [qty, priceInput, priceMode, lineBuyBy, linePack, currency, rate]);
+    }, [qty, priceInput, priceMode, lineBuyBy, linePack, currency, rate, missingInput]);
 
     const resetLine = () => {
         setQty("");
@@ -201,6 +218,32 @@ export function InvestmentForm({ editId, onSuccess, onCancel }: { editId?: strin
         setSelectedProduct("");
         setProductSearch("");
         setPackQtyInput("1");
+        setMissingInput("");
+    };
+
+    /** Puts a line back in the entry row to change it (it is added again with « + »). */
+    const editLine = (idx: number) => {
+        const line = items[idx];
+        resetLine();
+        if (line.isNew) {
+            setIsCreatingNew(true);
+            setNewName(line.productName);
+            setNewUnit(line.newUnit || "PIECE");
+        } else {
+            setSelectedProduct(line.productId);
+            setProductSearch(line.productName);
+            setPackQtyInput(String(line.packQty));
+            setBuyBy(line.buyBy);
+        }
+        setQty(String(line.displayQty));
+        setPriceMode("TOTAL");
+        // The line total, in the currency the form is typed in.
+        const totalCdf = toCdf(line.amount, line.amountCurrency);
+        const total = line.amountCurrency === currency ? line.amount : currency === "USD" ? (rate ? totalCdf / rate : 0) : totalCdf;
+        setPriceInput(String(Math.round(total * 100) / 100));
+        setLocation(line.location);
+        setMissingInput(line.missing ? String(line.missing) : "");
+        setItems(items.filter((_, i) => i !== idx));
     };
 
     const pickProduct = (p: any) => {
@@ -213,6 +256,10 @@ export function InvestmentForm({ editId, onSuccess, onCancel }: { editId?: strin
 
     const addItem = () => {
         if (!preview) return;
+        if (!preview.missingOk) {
+            showToast("Il manque plus que ce qui a été acheté", "error");
+            return;
+        }
         if (!isCreatingNew && !product) return;
         if (isCreatingNew && newName.trim().length < 2) return;
         if (currency === "USD" && !(rate > 0)) {
@@ -231,6 +278,7 @@ export function InvestmentForm({ editId, onSuccess, onCancel }: { editId?: strin
                 buyBy: "UNIT",
                 displayQty: preview.q,
                 quantity: preview.stockQty,
+                missing: preview.missing,
                 amount: preview.total,
                 amountCurrency: currency,
                 location,
@@ -248,6 +296,7 @@ export function InvestmentForm({ editId, onSuccess, onCancel }: { editId?: strin
                 buyBy: lineBuyBy,
                 displayQty: preview.q,
                 quantity: preview.stockQty,
+                missing: preview.missing,
                 amount: preview.total,
                 amountCurrency: currency,
                 location,
@@ -293,6 +342,7 @@ export function InvestmentForm({ editId, onSuccess, onCancel }: { editId?: strin
                         productName: i.productName,
                         newUnit: i.newUnit,
                         quantity: i.quantity,
+                        missing: i.missing,
                         lineTotalCdf: Math.round(toCdf(i.amount, i.amountCurrency) * 100) / 100,
                         location: i.location,
                     })),
@@ -512,6 +562,23 @@ export function InvestmentForm({ editId, onSuccess, onCancel }: { editId?: strin
                         />
                     </div>
 
+                    <Field label={`Manquants (${unitOne(lineSaleUnit) || "unité"}s)`}>
+                        <input
+                            type="number"
+                            inputMode="decimal"
+                            min={0}
+                            step="any"
+                            value={missingInput}
+                            onChange={(e) => setMissingInput(e.target.value)}
+                            placeholder="0"
+                            title="Payés mais pas encore reçus : ils n'entrent pas en stock tant qu'ils ne sont pas récupérés"
+                            className={cn(
+                                "w-24 p-2 border rounded text-sm text-center font-bold outline-none",
+                                num(missingInput) > 0 ? "border-amber-300 bg-amber-50 text-amber-800" : "border-gray-300"
+                            )}
+                        />
+                    </Field>
+
                     <Field label="Destination">
                         <select value={location} onChange={(e) => setLocation(e.target.value)} className="p-2 border border-gray-300 rounded text-sm bg-gray-50">
                             {LOCATIONS.map((l) => <option key={l.id} value={l.id}>{l.label}</option>)}
@@ -532,9 +599,18 @@ export function InvestmentForm({ editId, onSuccess, onCancel }: { editId?: strin
                 {preview && (product || isCreatingNew) && (
                     <div className="text-xs text-blue-900 bg-white border border-blue-100 rounded px-3 py-2 flex flex-wrap gap-x-5 gap-y-1">
                         <span>
-                            Stock : <b>+{preview.stockQty.toLocaleString("fr-FR")} {unitOne(lineSaleUnit)}(s)</b>
-                            {lineBuyBy === "PACK" && <span className="text-gray-500"> ({preview.q} × {linePack})</span>}
+                            Stock : <b>+{(preview.stockQty - preview.missing).toLocaleString("fr-FR")} {unitOne(lineSaleUnit)}(s)</b>
+                            {lineBuyBy === "PACK" && <span className="text-gray-500"> ({preview.q} × {linePack}{preview.missing > 0 ? ` − ${preview.missing}` : ""})</span>}
                         </span>
+                        {preview.missing > 0 && (
+                            <span className={preview.missingOk ? "text-amber-700" : "text-red-600"}>
+                                {preview.missingOk ? (
+                                    <>À récupérer : <b>{preview.missing.toLocaleString("fr-FR")} {unitOne(lineSaleUnit)}(s)</b></>
+                                ) : (
+                                    "Plus de manquants que d'unités achetées"
+                                )}
+                            </span>
+                        )}
                         <span>Total ligne : <b>{show(preview.totalCdf)}</b></span>
                         <span>
                             Coût : <b>{fc(preview.unitCostCdf)} / {unitOne(lineSaleUnit)}</b>
@@ -578,8 +654,15 @@ export function InvestmentForm({ editId, onSuccess, onCancel }: { editId?: strin
                                             <div className="font-bold">
                                                 {item.displayQty.toLocaleString("fr-FR")} {item.buyBy === "PACK" ? item.purchaseUnit : unitOne(item.saleUnit)}
                                             </div>
-                                            {item.buyBy === "PACK" && (
-                                                <div className="text-[10px] text-blue-500">= {item.quantity.toLocaleString("fr-FR")} {unitOne(item.saleUnit)}(s) en stock</div>
+                                            {(item.buyBy === "PACK" || item.missing > 0) && (
+                                                <div className="text-[10px] text-blue-500">
+                                                    = {(item.quantity - item.missing).toLocaleString("fr-FR")} {unitOne(item.saleUnit)}(s) en stock
+                                                </div>
+                                            )}
+                                            {item.missing > 0 && (
+                                                <div className="text-[10px] font-bold text-amber-700">
+                                                    {item.missing.toLocaleString("fr-FR")} manquant(s) à récupérer
+                                                </div>
                                             )}
                                         </td>
                                         <td className="p-3 text-right text-gray-600">
@@ -598,8 +681,11 @@ export function InvestmentForm({ editId, onSuccess, onCancel }: { editId?: strin
                                                 </div>
                                             )}
                                         </td>
-                                        <td className="p-3 text-center">
-                                            <button type="button" onClick={() => setItems(items.filter((_, i) => i !== idx))} className="text-red-400 hover:text-red-600">
+                                        <td className="p-3 text-center whitespace-nowrap">
+                                            <button type="button" onClick={() => editLine(idx)} className="text-blue-500 hover:text-blue-700 mr-3" title="Modifier la ligne">
+                                                <Pencil size={14} />
+                                            </button>
+                                            <button type="button" onClick={() => setItems(items.filter((_, i) => i !== idx))} className="text-red-400 hover:text-red-600" title="Supprimer la ligne">
                                                 <Trash2 size={14} />
                                             </button>
                                         </td>

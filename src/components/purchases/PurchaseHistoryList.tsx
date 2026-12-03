@@ -106,6 +106,11 @@ export function PurchaseHistoryList({
                                             {inv.notes || `${inv._count?.movements ?? 0} produit(s)`}
                                         </div>
                                         <div className="text-[10px] text-gray-400">Saisi par {inv.user?.name || "—"}</div>
+                                        {inv.missingQty > 0 && (
+                                            <div className="mt-1 inline-block text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded">
+                                                {Number(inv.missingQty).toLocaleString("fr-FR")} manquant(s) à récupérer
+                                            </div>
+                                        )}
                                     </td>
                                     <td className="px-4 py-3 text-center">
                                         <span

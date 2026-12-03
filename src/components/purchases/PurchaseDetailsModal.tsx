@@ -66,10 +66,14 @@ export function PurchaseDetailsModal({ isOpen, onClose, investment }: PurchaseDe
                             </thead>
                             <tbody className="divide-y divide-gray-100">
                                 {investment.movements?.map((mov: any) => (
-                                    <tr key={mov.id}>
+                                    <tr key={mov.id} className={mov.missing ? "bg-amber-50/60" : undefined}>
                                         <td className="px-4 py-3">
                                             <div className="font-medium text-gray-800">{mov.product?.name}</div>
-                                            <div className="text-[10px] text-gray-400">ID: {mov.productId.slice(-6)}</div>
+                                            {mov.missing ? (
+                                                <div className="text-[10px] font-bold text-amber-700">Manquant à récupérer (pas encore en stock)</div>
+                                            ) : (
+                                                <div className="text-[10px] text-gray-400">ID: {mov.productId.slice(-6)}</div>
+                                            )}
                                         </td>
                                         <td className="px-4 py-3 text-center">
                                             <div className="flex items-center justify-center gap-1 text-xs text-gray-600">
